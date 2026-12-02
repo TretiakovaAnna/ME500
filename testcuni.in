@@ -1,0 +1,74 @@
+# =====================================================================
+# Ni-Cu random fcc alloy / liquid: one (xNi, T) point per run
+# Usage:
+#   lmp -in in.NiCu -var xNi 0.3 -var T 600 -var seed 12345
+# Output:
+#   results.csv                 (one line appended per run)
+#   snaps/snap_x<xNi>_T<T>.lammpstrj  (per-atom snapshots for CNN training)
+# =====================================================================
+variable xNi     index 0.3
+variable T       index 600
+variable seed    index 12345
+variable potfile index Cu_Ni_Fischer_2018.eam.alloy
+variable nrep    index 4                  # 4x4x4 fcc cells = 256 atoms
+
+variable xCu     equal 1.0-${xNi}
+variable a       equal 3.615-0.095*${xNi} # Vegard's law (Cu 3.615, Ni 3.520 A)
+variable rc      equal 0.854*${a}         # FCC CNA cutoff = (1/sqrt2 + 1)/2 * a, between 1st and 2nd shell
+variable tag     string x${xNi}_T${T}
+variable T2      equal 2.0*${T}
+
+units           metal
+atom_style      atomic
+boundary        p p p
+
+# ---------------- build random alloy ----------------
+lattice         fcc ${a}
+region          box block 0 ${nrep} 0 ${nrep} 0 ${nrep}
+create_box      2 box
+create_atoms    1 box                     # all type 1 (Ni) ...
+set             type 1 type/fraction 2 ${xCu} ${seed}   # ... then convert xCu of them to Cu (type 2)
+
+pair_style      eam/alloy
+pair_coeff      * * ${potfile} Ni Cu      # type 1 = Ni, type 2 = Cu
+
+neighbor        2.0 bin
+neigh_modify    delay 0 every 1 check yes
+timestep        0.002
+
+# ---------------- equilibration (NPT, 0 bar) ----------------
+velocity        all create ${T2} ${seed} mom yes rot yes dist gaussian
+fix             npt all npt temp ${T} ${T} 0.2 iso 0.0 0.0 2.0
+
+# Monte Carlo swaps -> chemical equilibration (solid solution / ordering / clustering)
+# Skipped for the pure elements.
+if "${xNi} > 0.0 && ${xNi} < 1.0" then &
+  "fix mc all atom/swap 100 100 ${seed} ${T} ke yes types 1 2"
+
+thermo          2500
+thermo_style    custom step temp pe vol press density
+run             25000                     # 50 ps equilibration
+
+# ---------------- production ----------------
+compute         cna  all cna/atom ${rc}
+variable        isfcc atom c_cna==1
+compute         nfcc all reduce sum v_isfcc
+compute         msd  all msd com yes      # reference = start of production
+variable        ffcc equal c_nfcc/atoms
+variable        pea  equal pe/atoms
+variable        vola equal vol/atoms
+shell           mkdir -p snaps
+
+fix             ave all ave/time 500 10 5000 v_pea v_vola v_ffcc c_msd[4]
+
+dump            d1 all custom 5000 snaps/snap_${tag}.lammpstrj id type x y z c_cna
+dump_modify     d1 sort id
+
+run             25000                     # 50 ps production
+
+# ---------------- write summary line ----------------
+variable        o1 equal f_ave[1]
+variable        o2 equal f_ave[2]
+variable        o3 equal f_ave[3]
+variable        o4 equal f_ave[4]
+print           "${xNi},${T},${o1},${o2},${o3},${o4}" append results.csv screen no
