@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Train a 3D CNN on the LAMMPS snapshots (snap_x<xNi>_T<T>.lammpstrj) to classify
-solid / mixed / liquid, then build a Ni-Cu phase diagram (SOLIDUS + LIQUIDUS curves)
+solid / liquid, then build a Ni-Cu phase diagram (SOLIDUS + LIQUIDUS curves)
 from the CNN predictions and compare it with the MD-derived one.
 
 Pipeline
@@ -9,7 +9,7 @@ Pipeline
   2. voxelize atoms into a 2-channel (Ni, Cu) 3D density grid (periodic box)
   3. label each (xNi,T) point from results.csv using the MSD (same thresholds as plot_phase_diagram.py)
   4. cross-validation BY POINT (--kfold 5): every (x,T) point is predicted by a model that never saw it
-  5. CNN solidus  = T where P(solid)  falls through 0.5   (solid -> mixed/liquid)
+  5. CNN solidus = temperature where P(solid) falls below 0.5
      CNN liquidus = T where P(liquid) rises  through 0.5  (-> liquid)
   6. plot CNN solidus/liquidus vs MD solidus/liquidus
 
@@ -36,7 +36,7 @@ import torch.nn as nn
 
 # ---------------- limits ----------------
 XNI_MIN, XNI_MAX, XNI_STEP = 0.0, 1.0, 0.1  # Ni fraction range
-T_MIN, T_MAX, T_STEP = 500, 2500, 100      # temperature range (K)
+T_MIN, T_MAX, T_STEP = 500, 2500, 25     # temperature range (K)
 START_FROM = None                           # start here (xNi, T), e.g. ("1.0", 2200); None = use everything
 # Grid order is xNi-major, T inner (same as the LAMMPS loop): START_FROM drops every
 
@@ -55,7 +55,7 @@ ALLOWED = {(round(float(x), 1), T) for x, T in _grid}
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--snapdir", default="snaps")
-ap.add_argument("--results", default="resultsCNN.csv")
+ap.add_argument("--results", default="resultsMD.csv")
 ap.add_argument("--grid", type=int, default=16, help="voxels per box edge")
 ap.add_argument("--epochs", type=int, default=40)
 ap.add_argument("--batch", type=int, default=32)
@@ -79,7 +79,7 @@ args = ap.parse_args()
 np.random.seed(args.seed)
 torch.manual_seed(args.seed)
 G = args.grid
-CLASSES = ["solid", "mixed", "liquid"]
+CLASSES = ["solid", "liquid"]
 
 # ---------------------------------------------------------------- 1. read snapshots
 def read_frames(fn):
@@ -118,13 +118,23 @@ res = pd.read_csv(args.results).drop_duplicates(["xNi", "T"], keep="last")
 msd_of = {(round(r.xNi, 1), int(r.T)): r.msd for r in res.itertuples()}
 
 def label_of(msd):
-    return 0 if msd < args.msd_solid else (2 if msd > args.msd_liquid else 1)
+    if msd < args.msd_solid:
+        return 0  # solid
+    elif msd > args.msd_liquid:
+        return 1  # liquid
+    else:
+        raise ValueError(
+            f"MSD={msd} falls into the unclassified intermediate range"
+        )
 
 X, y, pts = [], [], []
 files = sorted(glob.glob(os.path.join(args.snapdir, "snap_x*_T*.lammpstrj")))
 print(f"Found {len(files)} snapshot files")
 for fn in files:
-    m = re.search(r"snap_x(\d+)[._](\d+)_T(\d+)\.lammpstrj", os.path.basename(fn))
+    m = re.search(
+    r"snap_x(\d+)\.(\d+)_T(\d+)\.lammpstrj",
+    os.path.basename(fn)
+)
     if m is None:
         print("  cannot parse filename", fn, "- skipped")
         continue
@@ -154,7 +164,7 @@ if not X:
 X = np.stack(X); y = np.array(y); pts = np.array(pts)   # pts[:,0]=xNi, pts[:,1]=T
 uniq = sorted(set(map(tuple, pts)))
 print(f"{len(X)} frames from {len(uniq)} (x,T) points; "
-      f"class counts {dict(zip(CLASSES, map(int, np.bincount(y, minlength=3))))}")
+      f"class counts {dict(zip(['solid', 'liquid'], map(int, np.bincount(y, minlength=2))))}")
 
 # ---------------------------------------------------------------- model
 class Net(nn.Module):
@@ -169,7 +179,7 @@ class Net(nn.Module):
             block(16, 32), nn.MaxPool3d(2),
             block(32, 64),
             nn.AdaptiveAvgPool3d(1), nn.Flatten())
-        self.head = nn.Sequential(nn.Dropout(0.3), nn.Linear(64, 3))
+        self.head = nn.Sequential(nn.Dropout(0.3), nn.Linear(64, 2))
     def forward(self, x):
         return self.head(self.features(x))
 
@@ -214,7 +224,7 @@ def predict_proba(model, Xnp):
     for i in range(0, len(Xnp), 128):
         xb = torch.tensor(Xnp[i:i + 128], device=device)
         out.append(torch.softmax(model(xb), 1).cpu().numpy())
-    return np.concatenate(out) if out else np.zeros((0, 3))
+    return np.concatenate(out) if out else np.zeros((0, 2))
 
 def xent(P, yy):
     """Plain (unweighted) cross-entropy from softmax probabilities."""
@@ -223,8 +233,8 @@ def xent(P, yy):
 def train(Xtr, ytr, Xte, yte):
     model = Net().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    cnt = np.bincount(ytr, minlength=3).astype(float)
-    w = np.where(cnt > 0, len(ytr) / (3 * np.maximum(cnt, 1)), 0.0)
+    cnt = np.bincount(ytr, minlength=2).astype(float)
+    w = np.where(cnt > 0, len(ytr) / (2 * np.maximum(cnt, 1)), 0.0)
     loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(w, dtype=torch.float32, device=device))
     Xtr_t, ytr_t = torch.tensor(Xtr, device=device), torch.tensor(ytr, device=device)
     hist = []
@@ -254,7 +264,7 @@ def train(Xtr, ytr, Xte, yte):
 
 # ---------------------------------------------------------------- 4. train / predict
 rng = np.random.default_rng(args.seed)
-P = np.zeros((len(X), 3))
+P = np.zeros((len(X), 2))
 held = np.zeros(len(X), bool)
 histories = []
 order = rng.permutation(len(uniq))
@@ -280,7 +290,7 @@ for k, f in enumerate(folds):
 if not (args.kfold and args.kfold > 1):          # single split: also predict training points
     P[~held] = predict_proba(model, X[~held])
 
-conf = np.zeros((3, 3), int)
+conf = np.zeros((2, 2), int)
 for t, p in zip(y[held], P[held].argmax(1)):
     conf[t, p] += 1
 print("\nHeld-out confusion matrix (rows = MD label, cols = CNN prediction)")
@@ -312,12 +322,12 @@ ax[1].legend(fontsize=7, ncol=2, loc="lower right")
 
 cmn = conf / np.maximum(conf.sum(1, keepdims=True), 1)
 im = ax[2].imshow(cmn, cmap="Blues", vmin=0, vmax=1)
-for i in range(3):
-    for j in range(3):
+for i in range(2):
+    for j in range(2):
         ax[2].text(j, i, f"{conf[i, j]}\n({cmn[i, j]:.0%})", ha="center", va="center",
                    color="white" if cmn[i, j] > 0.5 else "black")
-ax[2].set_xticks(range(3)); ax[2].set_xticklabels(CLASSES)
-ax[2].set_yticks(range(3)); ax[2].set_yticklabels(CLASSES)
+ax[2].set_xticks(range(2)); ax[2].set_xticklabels(CLASSES)
+ax[2].set_yticks(range(2)); ax[2].set_yticklabels(CLASSES)
 ax[2].set_xlabel("CNN prediction"); ax[2].set_ylabel("MD label")
 ax[2].set_title("Held-out confusion matrix"); fig.colorbar(im, ax=ax[2])
 plt.tight_layout()
@@ -328,9 +338,15 @@ rows = []
 for key in uniq:
     sel = np.all(pts == key, axis=1)
     p = P[sel].mean(0)
-    rows.append(dict(xNi=key[0], T=key[1], md_label=CLASSES[label_of(msd_of[key])],
-                     cnn_label=CLASSES[int(p.argmax())], p_solid=p[0], p_mixed=p[1],
-                     p_liquid=p[2], held_out=bool(held[sel].all())))
+    rows.append(dict(
+    xNi=key[0],
+    T=key[1],
+    md_label=CLASSES[label_of(msd_of[key])],
+    cnn_label=CLASSES[int(p.argmax())],
+    p_solid=p[0],
+    p_liquid=p[1],
+    held_out=bool(held[sel].all())
+))
 out = pd.DataFrame(rows)
 out.to_csv("cnn_predictions.csv", index=False)
 ho = out[out.held_out]
@@ -393,7 +409,7 @@ for name, c, m in [("solidus", cnn_sol, md_sol), ("liquidus", cnn_liq, md_liq)]:
 dx = xs[1] - xs[0] if len(xs) > 1 else 0.1
 dT = Ts[1] - Ts[0] if len(Ts) > 1 else 100
 ext = [xs[0] - dx / 2, xs[-1] + dx / 2, Ts[0] - dT / 2, Ts[-1] + dT / 2]
-cmap = ListedColormap(["#4c72b0", "#dd8452", "#c44e52"])
+cmap = ListedColormap(["#4c72b0", "#c44e52"])
 ci = {c: i for i, c in enumerate(CLASSES)}
 G_cnn = np.full_like(G_ps, np.nan); G_md = np.full_like(G_ps, np.nan)
 for r in out.itertuples():
@@ -403,7 +419,7 @@ for r in out.itertuples():
 # main figure: phase diagram with solidus / liquidus
 fig, ax = plt.subplots(figsize=(7.5, 5.5))
 ax.imshow(np.ma.masked_invalid(G_cnn), origin="lower", aspect="auto", extent=ext,
-          cmap=cmap, vmin=0, vmax=2, alpha=0.25)
+          cmap=cmap, vmin=0, vmax=1, alpha=0.25)
 ax.plot(xs, md_sol, "k--s", mfc="none", label="MD solidus")
 ax.plot(xs, md_liq, "r--^", mfc="none", label="MD liquidus")
 ax.plot(xs, cnn_sol, "k-o", label="CNN solidus")
@@ -422,7 +438,7 @@ plt.savefig("NiCu_cnn_phase_diagram.png", dpi=200)
 # diagnostics figure
 fig, ax = plt.subplots(1, 3, figsize=(17, 5))
 for a, g, title in [(ax[0], G_md, "MD label (from MSD)"), (ax[1], G_cnn, "CNN prediction")]:
-    a.imshow(np.ma.masked_invalid(g), origin="lower", aspect="auto", extent=ext, cmap=cmap, vmin=0, vmax=2)
+    a.imshow(np.ma.masked_invalid(g), origin="lower", aspect="auto", extent=ext, cmap=cmap, vmin=0, vmax=1)
     a.set_title(title)
 im = ax[2].imshow(np.ma.masked_invalid(G_pl), origin="lower", aspect="auto", extent=ext,
                   cmap="coolwarm", vmin=0, vmax=1)
@@ -430,7 +446,6 @@ ax[2].set_title("CNN P(liquid)"); fig.colorbar(im, ax=ax[2])
 for a in ax:
     a.set_xlabel("x$_{Ni}$"); a.set_ylabel("T (K)")
 ax[0].plot([], [], "s", color="#4c72b0", label="solid")
-ax[0].plot([], [], "s", color="#dd8452", label="mixed")
 ax[0].plot([], [], "s", color="#c44e52", label="liquid")
 ax[0].legend(fontsize=8, loc="upper right")
 plt.tight_layout()
